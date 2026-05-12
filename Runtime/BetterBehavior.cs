@@ -180,7 +180,7 @@ namespace com.DarisaDesigns
         public IEnumerator SafelyWrapIEnum(IEnumerator targetWork, Action<Exception> onException = null, long workId = -1, string trace = null, bool suppressWarnings = false)
         {
             if (targetWork == null)
-                throw new ArgumentException("Target IEnumerator targetWork cannot be null.");
+                yield break;
             var stack = new Stack<IEnumerator>();
             stack.Push(targetWork);
 
@@ -210,7 +210,6 @@ namespace com.DarisaDesigns
                     break;
                 }
                 var cur = stack.Peek();
-                object current;
                 bool movedNext = false;
                 try
                 {
@@ -222,14 +221,9 @@ namespace com.DarisaDesigns
                         stack.Pop();
                         continue;
                     }
-                    current = cur.Current;
                 }
                 catch (Exception e)
                 {
-                    // On exception, we're done. Feed it to any passed action then yield.
-                    if (cur is IDisposable disposeMe)
-                        disposeMe.Dispose();
-                    stack.Pop(); // cur was gathered via Peek, so pop one first to avoid double-dispose
                     while (stack.Count > 0)
                     {
                         var parent = stack.Pop();
@@ -242,40 +236,42 @@ namespace com.DarisaDesigns
                     yield break;
                 }
 
-                // ensure that nested IEnumerators are handled in the same manner
-                if (current is IEnumerator nested)
-                {
-                    stack.Push(nested);
-
-                    // // wait for next frame if appropriate
-                    // if (movedNext)
-                    //     yield return null;
-                    continue;
-                }
-
                 if (workId == -1) // value -1 treated as temp value and set on the fly for naked calls
                     workIdCallTraces[-1] = trace;
 
-                if (!suppressWarnings && current is Coroutine)
+                switch (cur.Current)
                 {
-                    Debug.LogWarning("Please use form: yield return MyIEnumeratorCall() rather than yield return StartCoroutine(MyIEnumeratorCall()) to allow BetterBehavior full scope. Continuing unsafe execution.");
-                    PrintStack();
+                    case null:
+                        yield return null;
+                        break;
+                    case IEnumerator iEnum:
+                        stack.Push(iEnum);
+                        break;
+                    case Coroutine: // derives from YieldInstruction, therefore must come first
+                        if (!suppressWarnings)
+                        {
+                            Debug.LogWarning($"{cur.ToString()}\nPlease use form: yield return MyIEnumeratorCall() rather than yield return StartCoroutine(MyIEnumeratorCall()) to allow BetterBehavior full scope. Continuing unsafe execution.");
+                            PrintStack();
+                        }
+                        break;
+                    case AsyncOperation: // derives from YieldInstruction, therefore must come first
+                        if (!suppressWarnings)
+                        {
+                            Debug.LogWarning("BetterBehavior cannot control behavior of nested AsyncOperation. Continuing unsafe execution.");
+                            PrintStack();
+                        }
+                        break;
+                    case YieldInstruction yieldInstruction: // at this point, there should only be stuff like WaitForSeconds left...
+                        yield return yieldInstruction;
+                        break;
+                    default:
+                        if (!suppressWarnings)
+                        {
+                            Debug.LogWarning("BetterBehavior can safely consume exclusively IEnumerators, YieldInstruction, CustomYieldInstruction, and null (including nested operations). Continuing unsafe execution.");
+                            PrintStack();
+                        }
+                        break;
                 }
-                else if (!suppressWarnings && current is AsyncOperation)
-                {
-                    Debug.LogWarning("BetterBehavior cannot control behavior of nested AsyncOperation. Continuing unsafe execution.");
-                    PrintStack();
-                }
-                else if (!suppressWarnings
-                    && current != null
-                    && current is not YieldInstruction
-                    && current is not CustomYieldInstruction)
-                {
-                    Debug.LogWarning("BetterBehavior can safely consume exclusively IEnumerators, YieldInstruction, CustomYieldInstruction, and null (including nested operations). Continuing unsafe execution.");
-                    PrintStack();
-                }
-
-                yield return current;
 
                 IEnumerator TerminateStack()
                 {
