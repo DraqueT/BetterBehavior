@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using UnityEngine;
+using UnityEngine.Events;
 
 namespace com.DarisaDesigns
 {
@@ -11,6 +12,7 @@ namespace com.DarisaDesigns
     /// defaults to ID = 0, which keeps track of multiple queues, but additional queues can be accessed
     /// as well if you need multiple queues for a single object.
     /// </summary>
+    [DefaultExecutionOrder(0)]
     public class BetterBehavior : MonoBehaviour
     {
         private readonly Dictionary<int, IEnumerator> CurQueueIEnumerators = new();
@@ -18,8 +20,17 @@ namespace com.DarisaDesigns
         private readonly Dictionary<int, Queue<WorkUnit>> workQueue = new();
         private readonly HashSet<long> cancelledWorkIds = new();
         private readonly Dictionary<int, long> assignedQueueWorkIds = new();
+        private readonly Dictionary<long, int> WorkIdsToQueueIds = new();
         private readonly Dictionary<long, string> workIdCallTraces = new();
+        private readonly List<Stack<IEnumerator>> AllWorkStacks = new();
+        protected UnityAction controlChangeCallback;
         private long curWorkId = 0;
+        private readonly int uniqueId = Guid.NewGuid().GetHashCode();
+
+        public virtual void OnDisable()
+        {
+            KillAllStacks();
+        }
 
         /// <summary>
         /// Use this as a top level call to start coroutines that will never be yielded. If they will be yielded, instead, call QueueIEnumerator
@@ -49,17 +60,39 @@ namespace com.DarisaDesigns
         /// <returns>IEnumerator representing the full work of the queue that work was assigned to.</returns>
         public IEnumerator QueueIEnumerator(IEnumerator work, bool resetQueue = false, int targetQueueId = 0, Action<Exception> onException = null, string trace = null, bool suppressWarnings = false)
         {
-            if (trace == null)
-                trace = Environment.StackTrace.ToString(); // if not passed, attempt to capture trace here
+            trace ??= Environment.StackTrace.ToString(); // if not passed, attempt to capture trace here
             if (this == null || this.gameObject == null || !this.gameObject.activeInHierarchy)
                 throw new Exception("Cannot run code from a disabled or inactive object");
             if (work == null)
                 throw new ArgumentException("Target IEnumerator work cannot be null.");
-            if (!workQueue.ContainsKey(targetQueueId))
-                workQueue[targetQueueId] = new();
+
+            if (resetQueue && targetQueueId == 0)
+                Debug.LogWarning("Resetting queue while using default queue is dangerous. Was this intended?");
 
             if (resetQueue)
+            {
                 ResetQueue(targetQueueId);
+
+                // avoid deadlock. Queue resets should happen fast, so just continue the show
+                // This also addresses the recursive scenario (please do NOT recurse with a single queue ID, but this guards aginast it)
+                const float MAX_QUEUE_WAIT = 1.0f;
+                var timeWaited = 0f;
+
+                // if work is cancelled, wait for cancelation before continuing (eventually give up, but log warning)
+                while ((IsQueueCancelled(targetQueueId)
+                        || CurQueueIEnumerators.ContainsKey(targetQueueId))
+                    && timeWaited < MAX_QUEUE_WAIT)
+                {
+                    yield return null;
+                    timeWaited += Time.deltaTime;
+                }
+
+                if (timeWaited > MAX_QUEUE_WAIT)
+                    Debug.LogWarning($"Hit max queue wait on queue id {targetQueueId}\n{trace}");
+            }
+
+            if (!workQueue.ContainsKey(targetQueueId))
+                workQueue[targetQueueId] = new();
 
             workQueue[targetQueueId].Enqueue(new(work, onException, suppressWarnings));
             if (!CurQueueIEnumerators.ContainsKey(targetQueueId) || CurQueueIEnumerators[targetQueueId] == null)
@@ -67,7 +100,6 @@ namespace com.DarisaDesigns
 
             if (CurQueueIEnumerators.TryGetValue(targetQueueId, out var myIEnumerator))
                 yield return myIEnumerator;
-            yield return null;
         }
 
         private long GetNextWorkId()
@@ -125,10 +157,17 @@ namespace com.DarisaDesigns
             yield return null;
         }
 
+        private bool IsQueueCancelled(int targetQueue)
+        {
+            if (assignedQueueWorkIds.TryGetValue(targetQueue, out var cancelledWorkId))
+                return cancelledWorkIds.Contains(cancelledWorkId);
+            return false;
+        }
+
         private IEnumerator RunQueue(int targetQueue, string trace)
         {
             // wait for prior iteration of queue to finish winding down before beginning
-            while (assignedQueueWorkIds.ContainsKey(targetQueue))
+            while (assignedQueueWorkIds.ContainsKey(targetQueue) || IsQueueCancelled(targetQueue))
                 yield return null;
 
             var workId = GetNextWorkId();
@@ -136,23 +175,33 @@ namespace com.DarisaDesigns
             try
             {
                 assignedQueueWorkIds[targetQueue] = workId;
-                while (workQueue[targetQueue].Count > 0 && this != null && !cancelledWorkIds.Contains(workId))
+                WorkIdsToQueueIds[workId] = targetQueue;
+                if (workQueue.TryGetValue(targetQueue, out var queue))
                 {
-                    var workUnit = workQueue[targetQueue].Dequeue();
-                    CurrentWork[targetQueue] = workUnit;
-                    yield return SafelyWrapIEnum(workUnit.targetIEnumerator, workUnit.OnException, workId, trace, workUnit.suppressWarnings);
+                    while (workQueue.ContainsKey(targetQueue) && queue.Count > 0 && this != null && !cancelledWorkIds.Contains(workId))
+                    {
+                        var workUnit = workQueue[targetQueue].Dequeue();
+                        CurrentWork[targetQueue] = workUnit;
+                        yield return SafelyWrapIEnum(workUnit.targetIEnumerator, workUnit.OnException, workId, trace, workUnit.suppressWarnings);
+                    }
                 }
-                CurQueueIEnumerators[targetQueue] = null;
             }
             finally
             {
+                CurQueueIEnumerators.Remove(targetQueue);
+                cancelledWorkIds.Remove(workId);
                 CurrentWork.Remove(targetQueue);
                 assignedQueueWorkIds.Remove(targetQueue);
+                if (WorkIdsToQueueIds.TryGetValue(workId, out var terminateQueueId))
+                    CurQueueIEnumerators.Remove(terminateQueueId);
+                WorkIdsToQueueIds.Remove(workId);
                 workIdCallTraces.Remove(workId);
             }
         }
 
         /// <summary>
+        /// Do NOT yield return this. Instead use SafelyWrapIEnum for this. The coroutine returned is managed, but cannot ITSELF be managed.
+        /// 
         /// A basic replacement for StartCoroutine. Wraps work in coroutine via StartCoroutine. Any final blocks are guaranteed to run post-uncaught exception.
         /// All exceptions are fed to the Debug log, whether or not there is an onException callback. Outside of testing, avoid yielding the returned value of this
         /// method, as that may result in a Coroutine with code which cannot be managed and loss of BetterBehavior guarantees.
@@ -182,6 +231,7 @@ namespace com.DarisaDesigns
             if (targetWork == null)
                 yield break;
             var stack = new Stack<IEnumerator>();
+            AllWorkStacks.Add(stack);
             stack.Push(targetWork);
 
             if (workId == -1 && trace == null)
@@ -206,7 +256,7 @@ namespace com.DarisaDesigns
             {
                 if (cancelledWorkIds.Contains(workId))
                 {
-                    yield return TerminateStack();
+                    TerminateStack();
                     break;
                 }
                 var cur = stack.Peek();
@@ -218,7 +268,9 @@ namespace com.DarisaDesigns
                     {
                         if (cur is IDisposable disposeMe)
                             disposeMe.Dispose();
-                        stack.Pop();
+                        // handles possibility that this work has been killed/stack is empty
+                        if (stack.Count > 0)
+                            stack.Pop();
                         continue;
                     }
                 }
@@ -233,6 +285,7 @@ namespace com.DarisaDesigns
                     Debug.LogException(e);
                     PrintStack();
                     SafeInvokeOnException(e);
+                    AllWorkStacks.Remove(stack);
                     yield break;
                 }
 
@@ -273,15 +326,11 @@ namespace com.DarisaDesigns
                         break;
                 }
 
-                IEnumerator TerminateStack()
+                void TerminateStack()
                 {
                     while (stack.Count > 0)
-                    {
                         if (stack.Pop() is IDisposable disposeMe)
                             disposeMe.Dispose();
-                    }
-                    yield return null; // yield to allow RunQueue() to quit before removing workId
-                    cancelledWorkIds.Remove(workId);
                 }
 
                 void PrintStack()
@@ -292,6 +341,8 @@ namespace com.DarisaDesigns
                         Debug.LogWarning($"Wrapped IEnumerator: {callerName}\nUnable to trace work's initial call stack.");
                 }
             }
+
+            AllWorkStacks.Remove(stack);
 
             void SafeInvokeOnException(Exception e)
             {
@@ -305,6 +356,24 @@ namespace com.DarisaDesigns
                     Debug.LogException(e2);
                 }
             }
+        }
+
+        /// <summary>
+        /// Kills all working stacks, ensuring that dispose runs for each
+        /// </summary>
+        private void KillAllStacks()
+        {
+            foreach (var stack in AllWorkStacks)
+                while (stack.Count > 0)
+                    if (stack.Pop() is IDisposable disposeMe)
+                        disposeMe.Dispose();
+            CurQueueIEnumerators.Clear();
+            CurrentWork.Clear();
+            workQueue.Clear();
+            assignedQueueWorkIds.Clear();
+            WorkIdsToQueueIds.Clear();
+            workIdCallTraces.Clear();
+            AllWorkStacks.Clear();
         }
     }
 

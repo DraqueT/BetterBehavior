@@ -45,7 +45,7 @@ Of Note:
 - If multiple queues are in use, no guarantees are made as to how time is distributed. This still depends on unity yield handling.
 
 LIMITATIONS:
-- BetterBehavior is currently cannot make guarantees within Coroutines or AsyncOperations. This applies to both the work fed to it directly and all downstream yielded objects.
+- BetterBehavior is currently cannot make guarantees within Coroutine or AsyncOperation objects. This applies to both the work fed to it directly and all downstream yielded objects.
 - *IMPORTANT* yield types such as WaitUntil and WaitWhile are accepted without warning, but HIDE UNMANAGED CODE. Any uncaught Exceptions thrown by these will result in hanging and unreported code. It is HIGHLY recommended that instead of these, patterns which simply use '''while (<case>) yield return null''' to avoid the problem altogether.
 - If Coroutines or AsyncOperations are encountered, crashes within them will simply hang as they would normally, with no visibility returned to the passed onException Action.
   - The reason for this is that types such as Coroutine and AsyncOperation cannot be unwound and executed step by step/have their exceptions caught and managed.
